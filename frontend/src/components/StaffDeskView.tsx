@@ -95,7 +95,14 @@ export function StaffDeskView({
                     <td className="py-3 pr-3 font-bold">#{b.queueNumber}</td>
                     <td className="py-3 pr-3">
                       <div className="font-medium text-slate-900">{b.user?.fullName ?? b.userId}</div>
-                      <div className="text-xs text-slate-500">{b.user?.studentCode ?? b.user?.email}</div>
+                      <div className="text-xs text-slate-500">
+                        {b.user?.studentCode ?? b.user?.email}
+                        {b.user && b.user.noShowLevel > 0 && (
+                          <span className="ml-2 rounded bg-orange-100 px-1.5 py-0.5 text-[10px] font-bold text-orange-800">
+                            No-show {Math.min(3, b.user.noShowLevel)}/3
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-3 pr-3 text-xs">{b.source}</td>
                     <td className="py-3 pr-3">

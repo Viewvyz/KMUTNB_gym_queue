@@ -6,17 +6,21 @@ import { LiveQueueView } from './components/LiveQueueView';
 import { LoginView } from './components/LoginView';
 import { MyQueueView } from './components/MyQueueView';
 import { StaffDeskView } from './components/StaffDeskView';
+import { ShiftUnit, TimeDebuggerWidget } from './components/TimeDebuggerWidget';
 import { translations } from './locales/translations';
 import { ApiError, apiRequest, createRealtimeSocket } from './services/api';
 import {
+  AdminSessionItem,
   AnalyticsSummary,
   AuditLogItem,
   BookingDto,
+  ClockState,
   EquipmentCondition,
   EquipmentItem,
   Locale,
   NotificationItem,
   PhysicalTicket,
+  Role,
   SessionSummary,
   SystemPolicy,
   UserDto,
@@ -34,6 +38,8 @@ export default function App() {
   const [user, setUser] = useState<UserDto | null>(null);
   const [demoUsers, setDemoUsers] = useState<UserDto[]>([]);
   const [session, setSession] = useState<SessionSummary | null>(null);
+  const [allSessions, setAllSessions] = useState<SessionSummary[]>([]);
+  const [clock, setClock] = useState<ClockState | null>(null);
   const [equipment, setEquipment] = useState<EquipmentItem[]>([]);
   const [activeBooking, setActiveBooking] = useState<BookingDto | null>(null);
   const [history, setHistory] = useState<BookingDto[]>([]);
@@ -47,6 +53,9 @@ export default function App() {
   }>({ bookings: [], tickets: [], students: [] });
   const [policies, setPolicies] = useState<SystemPolicy[]>([]);
   const [adminUsers, setAdminUsers] = useState<UserDto[]>([]);
+  const [adminTickets, setAdminTickets] = useState<PhysicalTicket[]>([]);
+  const [adminBookings, setAdminBookings] = useState<BookingDto[]>([]);
+  const [adminSessions, setAdminSessions] = useState<AdminSessionItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
 
@@ -69,12 +78,15 @@ export default function App() {
   );
 
   const loadPublic = useCallback(async () => {
-    const [sess, eq] = await Promise.all([
+    const [sess, list, eq] = await Promise.all([
       apiRequest<SessionSummary | null>('/sessions/current'),
+      apiRequest<SessionSummary[]>('/sessions'),
       apiRequest<EquipmentItem[]>('/equipment'),
     ]);
     setSession(sess);
+    setAllSessions(list);
     setEquipment(eq);
+    apiRequest<ClockState>('/debug/clock').then(setClock).catch(() => setClock(null));
     return sess;
   }, []);
 
@@ -85,11 +97,26 @@ export default function App() {
       setNotifications([]);
       return;
     }
-    const [act, hist, notifs] = await Promise.all([
+    const [freshMe, act, hist, notifs] = await Promise.all([
+      apiRequest<UserDto>('/auth/me').catch(() => u),
       apiRequest<BookingDto | null>('/bookings/me'),
       apiRequest<BookingDto[]>('/bookings/me/history'),
       apiRequest<NotificationItem[]>('/notifications'),
     ]);
+    setUser((prev) => {
+      if (
+        prev &&
+        prev.id === freshMe.id &&
+        prev.accountState === freshMe.accountState &&
+        prev.noShowLevel === freshMe.noShowLevel &&
+        prev.suspendedUntil === freshMe.suspendedUntil &&
+        prev.isBlacklisted === freshMe.isBlacklisted &&
+        prev.preferredLocale === freshMe.preferredLocale
+      ) {
+        return prev;
+      }
+      return freshMe;
+    });
     setActiveBooking(act);
     setHistory(hist);
     setNotifications(notifs);
@@ -104,14 +131,20 @@ export default function App() {
     }
 
     if (u.role === 'ADMIN') {
-      const [pol, users, logs, summary] = await Promise.all([
+      const [pol, users, tickets, bookings, sessions, logs, summary] = await Promise.all([
         apiRequest<SystemPolicy[]>('/admin/policies'),
         apiRequest<UserDto[]>('/admin/users'),
+        apiRequest<PhysicalTicket[]>('/admin/tickets'),
+        apiRequest<BookingDto[]>('/admin/bookings'),
+        apiRequest<AdminSessionItem[]>('/admin/sessions'),
         apiRequest<AuditLogItem[]>('/admin/audit-logs'),
         apiRequest<AnalyticsSummary>('/admin/analytics/summary'),
       ]);
       setPolicies(pol);
       setAdminUsers(users);
+      setAdminTickets(tickets);
+      setAdminBookings(bookings);
+      setAdminSessions(sessions);
       setAuditLogs(logs);
       setAnalytics(summary);
     }
@@ -153,9 +186,16 @@ export default function App() {
     socket.on('disconnect', () => setConnected(false));
     socket.on('queue:updated', (summary: SessionSummary) => {
       setSession(summary);
+      apiRequest<SessionSummary[]>('/sessions').then(setAllSessions).catch(() => {});
       if (user?.role === 'STAFF' || user?.role === 'ADMIN') {
         loadUserData(user, summary.id).catch(() => {});
       }
+    });
+    socket.on('clock:updated', (payload: { clock: ClockState; currentSession: SessionSummary | null }) => {
+      setClock(payload.clock);
+      if (payload.currentSession) setSession(payload.currentSession);
+      apiRequest<SessionSummary[]>('/sessions').then(setAllSessions).catch(() => {});
+      if (user) loadUserData(user, payload.currentSession?.id ?? session?.id).catch(() => {});
     });
     socket.on('equipment:updated', () => {
       apiRequest<EquipmentItem[]>('/equipment').then(setEquipment).catch(() => {});
@@ -225,6 +265,32 @@ export default function App() {
       await refreshAll();
       setTab('my-queue');
       notify('ok', locale === 'th' ? 'ดำเนินการจองสำเร็จ!' : 'Booking submitted!');
+    });
+
+  const handleShiftClock = (unit: ShiftUnit, amount: number) =>
+    withBusy(async () => {
+      const next = await apiRequest<ClockState>('/debug/clock/shift', {
+        method: 'POST',
+        body: JSON.stringify({ unit, amount }),
+      });
+      setClock(next);
+      await refreshAll();
+      const tr = next.triggered;
+      if (tr && (tr.autoNoShows > 0 || tr.expiredOffers > 0 || tr.sessionsUpdated > 0)) {
+        const msg =
+          locale === 'th'
+            ? `เลื่อนเวลาแล้ว (อัปเดต ${tr.sessionsUpdated} รอบ, ${tr.autoNoShows} No-show, ${tr.expiredOffers} Offer หมดอายุ)`
+            : `Clock shifted (${tr.sessionsUpdated} rounds, ${tr.autoNoShows} no-shows, ${tr.expiredOffers} expired offers)`;
+        notify('ok', msg);
+      }
+    });
+
+  const handleResetClock = () =>
+    withBusy(async () => {
+      const next = await apiRequest<ClockState>('/debug/clock/reset', { method: 'POST' });
+      setClock(next);
+      await refreshAll();
+      notify('ok', locale === 'th' ? 'รีเซ็ตนาฬิกาเป็นเวลาจริงแล้ว' : 'Clock reset to real time');
     });
 
   const unreadCount = notifications.filter((n) => !n.isRead).length;
@@ -326,11 +392,12 @@ export default function App() {
       )}
 
       {/* Main Content */}
-      <main className="mx-auto max-w-5xl px-4 py-6">
+      <main className={`mx-auto max-w-5xl px-4 py-6 ${clock ? 'xl:mr-[284px]' : ''}`}>
         {tab === 'live' && (
           <LiveQueueView
             locale={locale}
             session={session}
+            allSessions={allSessions}
             equipment={equipment}
             user={user}
             busy={busy}
@@ -460,6 +527,10 @@ export default function App() {
             locale={locale}
             policies={policies}
             users={adminUsers}
+            tickets={adminTickets}
+            bookings={adminBookings}
+            sessions={adminSessions}
+            equipment={equipment}
             auditLogs={auditLogs}
             analytics={analytics}
             busy={busy}
@@ -490,6 +561,84 @@ export default function App() {
                 notify('ok', locale === 'th' ? 'ปลดบัญชีดำเรียบร้อย' : 'User removed from blacklist');
               })
             }
+            onResetPenalty={(userId) =>
+              withBusy(async () => {
+                await apiRequest(`/admin/users/${userId}/reset-penalty`, { method: 'POST' });
+                await refreshAll();
+                notify('ok', locale === 'th' ? 'รีเซ็ตประวัติโทษเรียบร้อย (0/3)' : 'Penalty reset (0/3)');
+              })
+            }
+            onUpdateUser={(userId, payload) =>
+              withBusy(async () => {
+                await apiRequest(`/admin/users/${userId}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify(payload),
+                });
+                await refreshAll();
+                notify('ok', locale === 'th' ? 'อัปเดตข้อมูลผู้ใช้แล้ว' : 'User updated');
+              })
+            }
+            onUpdateTicket={(ticketId, status, forceRelease) =>
+              withBusy(async () => {
+                await apiRequest(`/admin/tickets/${ticketId}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({ status, forceRelease }),
+                });
+                await refreshAll();
+                notify('ok', locale === 'th' ? 'อัปเดตสถานะบัตรแล้ว' : 'Ticket updated');
+              })
+            }
+            onDeleteBooking={(bookingId) =>
+              withBusy(async () => {
+                await apiRequest(`/admin/bookings/${bookingId}`, { method: 'DELETE' });
+                await refreshAll();
+                notify('ok', locale === 'th' ? 'ลบรายการจองเรียบร้อย' : 'Booking deleted');
+              })
+            }
+            onCreateSession={(payload) =>
+              withBusy(async () => {
+                await apiRequest('/admin/sessions', {
+                  method: 'POST',
+                  body: JSON.stringify(payload),
+                });
+                await refreshAll();
+                notify('ok', locale === 'th' ? 'สร้างรอบเวลาใหม่แล้ว' : 'Session created');
+              })
+            }
+            onUpdateSession={(sessionId, payload) =>
+              withBusy(async () => {
+                await apiRequest(`/admin/sessions/${sessionId}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify(payload),
+                });
+                await refreshAll();
+                notify('ok', locale === 'th' ? 'อัปเดตรอบเวลาแล้ว' : 'Session updated');
+              })
+            }
+            onDeleteSession={(sessionId) =>
+              withBusy(async () => {
+                await apiRequest(`/admin/sessions/${sessionId}`, { method: 'DELETE' });
+                await refreshAll();
+                notify('ok', locale === 'th' ? 'ลบรอบเวลาแล้ว' : 'Session deleted');
+              })
+            }
+            onCreateEquipment={(payload) =>
+              withBusy(async () => {
+                await apiRequest('/admin/equipment', {
+                  method: 'POST',
+                  body: JSON.stringify(payload),
+                });
+                await refreshAll();
+                notify('ok', locale === 'th' ? 'เพิ่มอุปกรณ์แล้ว' : 'Equipment added');
+              })
+            }
+            onDeleteEquipment={(id) =>
+              withBusy(async () => {
+                await apiRequest(`/admin/equipment/${id}`, { method: 'DELETE' });
+                await refreshAll();
+                notify('ok', locale === 'th' ? 'ลบอุปกรณ์แล้ว' : 'Equipment deleted');
+              })
+            }
           />
         )}
 
@@ -497,6 +646,15 @@ export default function App() {
           <LoginView locale={locale} demoUsers={demoUsers} busy={busy} onLogin={handleDevLogin} />
         )}
       </main>
+
+      {/* Floating Frozen Time Debugger Side Panel (dev mode only) */}
+      <TimeDebuggerWidget
+        locale={locale}
+        clock={clock}
+        busy={busy}
+        onShift={handleShiftClock}
+        onReset={handleResetClock}
+      />
     </div>
   );
 }

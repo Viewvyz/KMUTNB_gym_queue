@@ -40,10 +40,27 @@ export interface SessionSummary {
   checkedInCount: number;
   waitingCount: number;
   estimatedWaitMinutes: number;
+  cancelDeadline?: string;
+  graceDeadline?: string;
+  isCancelAllowed?: boolean;
+  isGraceExpired?: boolean;
   policies: {
     cancelCutoffMinutes: number;
     gracePeriodMinutes: number;
     offerTimeoutMinutes: number;
+  };
+}
+
+export interface ClockState {
+  now: string;
+  realNow: string;
+  frozen: boolean;
+  offsetMs: number;
+  currentSession?: SessionSummary | null;
+  triggered?: {
+    sessionsUpdated: number;
+    expiredOffers: number;
+    autoNoShows: number;
   };
 }
 
@@ -119,5 +136,17 @@ export interface AnalyticsSummary {
   totalVisitsToday: number;
   uniqueVisitorsToday: number;
   totalBookingsToday: number;
+}
+
+export interface AdminSessionItem {
+  id: string;
+  name: string;
+  sessionDate: string;
+  startAt: string;
+  endAt: string;
+  ticketCapacity: number;
+  status: 'UPCOMING' | 'OPEN' | 'ACTIVE' | 'CLOSED';
+  isPrimeTime: boolean;
+  _count: { bookings: number };
 }
 

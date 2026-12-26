@@ -1,4 +1,5 @@
 import { Booking, BookingSource, Prisma } from '@prisma/client';
+import { getNow, getNowMs } from '../../lib/clock';
 import { AppError } from '../../lib/errors';
 import { getPolicyNumber } from '../../lib/policies';
 import { prisma } from '../../lib/prisma';
@@ -9,7 +10,7 @@ import {
   emitQueueUpdated,
   emitSlotOffered,
 } from '../../realtime/socket';
-import { getCurrentSession, getSessionSummary } from '../sessions/sessions.service';
+import { getCurrentSession, getSessionSummary, syncSessionStatuses } from '../sessions/sessions.service';
 
 export interface PostCommitEvents {
   sessionId: string;
@@ -79,7 +80,7 @@ export async function promoteNextWaitlisted(
   if (!next) return null;
 
   const timeoutMin = await getPolicyNumber(tx, 'backup_offer_timeout_minutes');
-  const offerExpiresAt = new Date(Date.now() + timeoutMin * 60 * 1000);
+  const offerExpiresAt = new Date(getNowMs() + timeoutMin * 60 * 1000);
 
   const offered = await tx.booking.update({
     where: { id: next.id },
@@ -195,10 +196,21 @@ export async function createBooking(params: {
     });
     const queueNumber = (last?.queueNumber ?? 0) + 1;
 
+    // Enforce session hasn't ended yet relative to current/simulated clock
+    const sessionRow = await tx.gymSession.findUnique({ where: { id: targetSession.id } });
+    if (sessionRow && getNowMs() >= sessionRow.endAt.getTime()) {
+      throw new AppError(
+        409,
+        'SESSION_CLOSED',
+        'รอบนี้สิ้นสุดลงแล้ว ไม่สามารถจองได้',
+        'This session has already ended.'
+      );
+    }
+
     const occupied = await countOccupiedSlots(tx, targetSession.id);
     const hasSeat = occupied < locked.ticket_capacity;
     const status = hasSeat ? 'RESERVED' : 'WAITLISTED';
-    const now = new Date();
+    const now = getNow();
 
     const created = await tx.booking.create({
       data: {
@@ -289,7 +301,7 @@ export async function cancelBooking(params: {
     if (!isStaffOverride) {
       const cutoffMinutes = await getPolicyNumber(tx, 'cancel_cutoff_minutes');
       const cutoffMs = booking.session.startAt.getTime() - cutoffMinutes * 60 * 1000;
-      if (Date.now() > cutoffMs && booking.status !== 'WAITLISTED') {
+      if (getNowMs() > cutoffMs && booking.status !== 'WAITLISTED') {
         throw new AppError(
           400,
           'CANCEL_CUTOFF_PASSED',
@@ -376,7 +388,7 @@ export async function acceptOffer(bookingId: string, userId: string) {
       );
     }
 
-    if (booking.offerExpiresAt && booking.offerExpiresAt.getTime() < Date.now()) {
+    if (booking.offerExpiresAt && booking.offerExpiresAt.getTime() < getNowMs()) {
       await tx.booking.update({
         where: { id: booking.id },
         data: { status: 'EXPIRED', offerExpiresAt: null },
@@ -476,7 +488,7 @@ export async function checkInBooking(params: {
 
     const checkedIn = await tx.booking.update({
       where: { id: booking.id },
-      data: { status: 'CHECKED_IN', ticketId: ticket.id, checkedInAt: new Date() },
+      data: { status: 'CHECKED_IN', ticketId: ticket.id, checkedInAt: getNow() },
       include: { session: true, ticket: true },
     });
 
@@ -533,7 +545,7 @@ export async function returnTicket(params: { bookingId: string; staffId: string 
       );
     }
 
-    const now = new Date();
+    const now = getNow();
     const isEarlyReturn = now.getTime() < booking.session.endAt.getTime();
 
     if (booking.ticketId !== null) {
@@ -580,7 +592,7 @@ export async function returnTicket(params: { bookingId: string; staffId: string 
   return updated;
 }
 
-export async function markNoShow(params: { bookingId: string; staffId: string; note?: string }) {
+export async function markNoShow(params: { bookingId: string; staffId: string | null; note?: string }) {
   const { bookingId, staffId, note } = params;
 
   const existing = await prisma.booking.findUnique({ where: { id: bookingId } });
@@ -612,12 +624,45 @@ export async function markNoShow(params: { bookingId: string; staffId: string; n
       include: { session: true, ticket: true },
     });
 
+    // Progressive online-booking suspension (Section 9.4 — distinct from Blacklist!)
+    // Default steps: 1st offence = 1 week, 2nd = 2 weeks, 3rd+ = 4 weeks (1 month)
+    const rawSteps = await tx.systemPolicy.findUnique({ where: { key: 'penalty_week_steps' } });
+    const weekSteps = (rawSteps?.value ?? '1,2,4')
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const steps = weekSteps.length > 0 ? weekSteps : [1, 2, 4];
+
+    const nextLevel = booking.user.noShowLevel + 1;
+    const stepWeeks = steps[Math.min(nextLevel - 1, steps.length - 1)];
+    const suspendStart = getNow();
+    const suspendEnd = new Date(suspendStart.getTime() + stepWeeks * 7 * 24 * 60 * 60 * 1000);
+
+    await tx.user.update({
+      where: { id: booking.userId },
+      data: {
+        noShowLevel: nextLevel,
+        suspendedUntil: suspendEnd,
+      },
+    });
+
+    await tx.penaltyRecord.create({
+      data: {
+        userId: booking.userId,
+        bookingId: booking.id,
+        offenceLevel: nextLevel,
+        suspendStart,
+        suspendEnd,
+        reason: note ?? `No-show offence #${nextLevel}: online booking suspended for ${stepWeeks} week(s)`,
+      },
+    });
+
     await tx.ticketEvent.create({
       data: {
         bookingId: booking.id,
         eventType: 'NO_SHOW',
         actorId: staffId,
-        note: note ?? 'Marked as no-show after grace period',
+        note: note ?? `Marked as no-show (offence #${nextLevel}, online suspended ${stepWeeks}w)`,
       },
     });
 
@@ -627,8 +672,18 @@ export async function markNoShow(params: { bookingId: string; staffId: string; n
         action: 'BOOKING_NO_SHOW',
         entityType: 'Booking',
         entityId: booking.id,
-        beforeState: { status: booking.status },
-        afterState: { status: 'NO_SHOW', note: note ?? null },
+        beforeState: {
+          status: booking.status,
+          noShowLevel: booking.user.noShowLevel,
+          suspendedUntil: booking.user.suspendedUntil,
+        },
+        afterState: {
+          status: 'NO_SHOW',
+          noShowLevel: nextLevel,
+          suspendedUntil: suspendEnd,
+          suspendWeeks: stepWeeks,
+          note: note ?? null,
+        },
       },
     });
 
@@ -637,7 +692,13 @@ export async function markNoShow(params: { bookingId: string; staffId: string; n
         userId: booking.userId,
         type: 'BOOKING_CHANGED',
         titleKey: 'notif.no_show',
-        payload: { bookingId: booking.id, sessionName: booking.session.name },
+        payload: {
+          bookingId: booking.id,
+          sessionName: booking.session.name,
+          offenceLevel: nextLevel,
+          suspendWeeks: stepWeeks,
+          suspendedUntil: suspendEnd.toISOString(),
+        },
       },
     });
 
@@ -654,23 +715,25 @@ export async function markNoShow(params: { bookingId: string; staffId: string; n
   return updated;
 }
 
-export async function expireOverdueOffers() {
+export async function expireOverdueOffers(): Promise<number> {
+  const nowMs = getNowMs();
   const overdue = await prisma.booking.findMany({
     where: {
       status: 'OFFERED',
-      offerExpiresAt: { lt: new Date() },
+      offerExpiresAt: { lt: new Date(nowMs) },
     },
     select: { id: true, sessionId: true },
     take: 20,
   });
 
+  let expiredCount = 0;
   for (const row of overdue) {
     const events = emptyEvents(row.sessionId);
     await prisma.$transaction(async (tx) => {
       const locked = await lockSessionRow(tx, row.sessionId);
       const fresh = await tx.booking.findUnique({ where: { id: row.id } });
       if (!fresh || fresh.status !== 'OFFERED') return;
-      if (!fresh.offerExpiresAt || fresh.offerExpiresAt.getTime() >= Date.now()) return;
+      if (!fresh.offerExpiresAt || fresh.offerExpiresAt.getTime() >= getNowMs()) return;
 
       const expired = await tx.booking.update({
         where: { id: fresh.id },
@@ -689,8 +752,53 @@ export async function expireOverdueOffers() {
 
       events.bookingUpdates.push({ userId: fresh.userId, booking: expired });
       await promoteNextWaitlisted(tx, fresh.sessionId, locked.ticket_capacity, null, events);
+      expiredCount++;
     });
     await dispatchEvents(events);
   }
+  return expiredCount;
+}
+
+/**
+ * Automatically marks RESERVED bookings as NO_SHOW once the (real or simulated) clock
+ * passes session.startAt + late_grace_period_minutes (BR-09..BR-12).
+ */
+export async function autoMarkOverdueNoShows(): Promise<number> {
+  const graceMinutes = await getPolicyNumber(prisma, 'late_grace_period_minutes');
+  const nowMs = getNowMs();
+
+  const overdueReserved = await prisma.booking.findMany({
+    where: { status: 'RESERVED' },
+    include: { session: true },
+  });
+
+  const targets = overdueReserved.filter(
+    (b) => nowMs > b.session.startAt.getTime() + graceMinutes * 60 * 1000
+  );
+
+  let count = 0;
+  for (const target of targets) {
+    try {
+      await markNoShow({
+        bookingId: target.id,
+        staffId: null,
+        note: `Auto no-show: arrived past ${graceMinutes} min grace period`,
+      });
+      count++;
+    } catch {
+      // Skip if booking state already changed concurrently
+    }
+  }
+  return count;
+}
+
+/**
+ * Runs all time-dependent transitions after a simulated clock jump (or periodically).
+ */
+export async function syncTimeBasedRules() {
+  const sessionsUpdated = await syncSessionStatuses();
+  const expiredOffers = await expireOverdueOffers();
+  const autoNoShows = await autoMarkOverdueNoShows();
+  return { sessionsUpdated, expiredOffers, autoNoShows };
 }
 

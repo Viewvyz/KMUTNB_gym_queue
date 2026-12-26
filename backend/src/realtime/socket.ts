@@ -60,6 +60,10 @@ export function emitEquipmentUpdated(payload: unknown) {
   ioInstance?.to('public').emit('equipment:updated', payload);
 }
 
+export function emitClockUpdated(payload: unknown) {
+  ioInstance?.to('public').emit('clock:updated', payload);
+}
+
 export function emitBookingUpdated(userId: string, payload: unknown) {
   ioInstance?.to(`user:${userId}`).emit('booking:updated', payload);
 }

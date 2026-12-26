@@ -7,6 +7,7 @@ import { adminRouter } from './modules/admin/admin.routes';
 import { analyticsRouter } from './modules/analytics/analytics.routes';
 import { authRouter } from './modules/auth/auth.routes';
 import { bookingsRouter } from './modules/bookings/bookings.routes';
+import { debugRouter } from './modules/debug/debug.routes';
 import { equipmentRouter } from './modules/equipment/equipment.routes';
 import { notificationsRouter } from './modules/notifications/notifications.routes';
 import { sessionsRouter } from './modules/sessions/sessions.routes';
@@ -43,6 +44,7 @@ export function createApp() {
   app.use('/api/v1/equipment', equipmentRouter);
   app.use('/api/v1/notifications', notificationsRouter);
   app.use('/api/v1/analytics', analyticsRouter);
+  app.use('/api/v1/debug', debugRouter);
 
   app.use((_req, res) => {
     res.status(404).json({

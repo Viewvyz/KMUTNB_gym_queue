@@ -1,9 +1,10 @@
 import { User } from '@prisma/client';
+import { getNowMs } from './clock';
 
 export type AccountState = 'normal' | 'online_suspended' | 'blacklisted';
 
 export function isCurrentlySuspended(user: Pick<User, 'suspendedUntil'>): boolean {
-  return user.suspendedUntil !== null && user.suspendedUntil.getTime() > Date.now();
+  return user.suspendedUntil !== null && user.suspendedUntil.getTime() > getNowMs();
 }
 
 export function getAccountState(user: Pick<User, 'isBlacklisted' | 'suspendedUntil'>): AccountState {

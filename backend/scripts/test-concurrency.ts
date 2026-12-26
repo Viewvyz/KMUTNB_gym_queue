@@ -1,6 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import assert from 'assert';
-import { createBooking, returnTicket } from '../src/modules/bookings/bookings.service';
+import { createBooking, markNoShow, returnTicket } from '../src/modules/bookings/bookings.service';
 
 const prisma = new PrismaClient();
 
@@ -136,6 +136,57 @@ async function run() {
       console.log('[PASS] Blacklisted user blocked both ONLINE and WALK_IN');
     }
 
+    // Test 5: Repeated no-shows escalate progressive online suspension (1 -> 2 -> 3)
+    const noShowSession = await prisma.gymSession.create({
+      data: {
+        name: '__TEST_NOSHOW_SESSION__',
+        sessionDate: testDate,
+        startAt: new Date(now.getTime() + 3 * 60 * 60 * 1000),
+        endAt: new Date(now.getTime() + 4 * 60 * 60 * 1000),
+        ticketCapacity: 30,
+        status: 'OPEN',
+      },
+    });
+    const strikeUser = await prisma.user.create({
+      data: {
+        email: `test.noshow.${Date.now()}@kmutnb.ac.th`,
+        fullName: 'NoShow Strike Test',
+        role: 'STUDENT',
+      },
+    });
+    userIds.push(strikeUser.id);
+
+    for (let level = 1; level <= 3; level++) {
+      const b = await createBooking({
+        userId: strikeUser.id,
+        sessionId: noShowSession.id,
+        source: 'WALK_IN',
+        actorId: userIds[0],
+      });
+      await markNoShow({ bookingId: b.id, staffId: userIds[0], note: `test offence ${level}` });
+      const after = await prisma.user.findUniqueOrThrow({ where: { id: strikeUser.id } });
+      assert.strictEqual(after.noShowLevel, level, `Expected noShowLevel ${level}, got ${after.noShowLevel}`);
+      assert.ok(after.suspendedUntil && after.suspendedUntil.getTime() > Date.now());
+      assert.strictEqual(after.isBlacklisted, false, 'No-show must NOT blacklist user');
+
+      let errCode = '';
+      try {
+        await createBooking({
+          userId: strikeUser.id,
+          sessionId: noShowSession.id,
+          source: 'ONLINE',
+          actorId: strikeUser.id,
+        });
+      } catch (e: unknown) {
+        errCode = (e as { code?: string }).code ?? '';
+      }
+      assert.strictEqual(errCode, 'ONLINE_SUSPENDED');
+    }
+    await prisma.penaltyRecord.deleteMany({ where: { userId: strikeUser.id } });
+    await prisma.booking.deleteMany({ where: { sessionId: noShowSession.id } });
+    await prisma.gymSession.delete({ where: { id: noShowSession.id } });
+    console.log('[PASS] Repeated No-show escalates level 1->2->3, blocks ONLINE, keeps WALK_IN & non-blacklisted');
+
     console.log('ALL TESTS PASSED!');
   } finally {
     // Cleanup synthetic records cleanly
@@ -143,6 +194,7 @@ async function run() {
       where: { currentBookingId: { not: null } },
       data: { status: 'AVAILABLE', currentBookingId: null },
     });
+    await prisma.penaltyRecord.deleteMany({ where: { userId: { in: userIds } } });
     await prisma.auditLog.deleteMany({ where: { actorId: { in: userIds } } });
     await prisma.booking.deleteMany({ where: { sessionId: session.id } });
     await prisma.gymSession.delete({ where: { id: session.id } });
