@@ -1,0 +1,284 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  STUDENT
+  PERSONNEL
+  STAFF
+  ADMIN
+}
+
+enum SessionStatus {
+  UPCOMING
+  OPEN
+  ACTIVE
+  CLOSED
+}
+
+enum TicketStatus {
+  AVAILABLE
+  ISSUED
+  DISABLED
+}
+
+enum BookingSource {
+  ONLINE
+  WALK_IN
+}
+
+enum BookingStatus {
+  WAITLISTED
+  OFFERED
+  RESERVED
+  CHECKED_IN
+  RETURNED
+  CANCELLED
+  NO_SHOW
+  EXPIRED
+}
+
+enum TicketEventType {
+  CREATED
+  OFFERED
+  CHECKED_IN
+  EARLY_RETURN
+  RETURNED
+  CANCELLED
+  NO_SHOW
+  EXPIRED
+  REORDERED
+}
+
+enum BlacklistAction {
+  ADD
+  REMOVE
+}
+
+enum EquipmentCondition {
+  NORMAL
+  DAMAGED
+  OUT_OF_SERVICE
+}
+
+enum ReportStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+}
+
+model User {
+  id              String    @id @default(uuid())
+  email           String    @unique
+  studentCode     String?   @unique @map("student_code")
+  fullName        String    @map("full_name")
+  role            Role      @default(STUDENT)
+  noShowLevel     Int       @default(0) @map("no_show_level")
+  suspendedUntil  DateTime? @map("suspended_until")
+  isBlacklisted   Boolean   @default(false) @map("is_blacklisted")
+  preferredLocale String    @default("th") @map("preferred_locale")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  bookings            Booking[]
+  ticketEvents        TicketEvent[]      @relation("ActorEvents")
+  penalties           PenaltyRecord[]    @relation("UserPenalties")
+  overriddenPenalties PenaltyRecord[]    @relation("OverriddenPenalties")
+  blacklistSubjects   BlacklistRecord[]  @relation("BlacklistSubject")
+  blacklistActions    BlacklistRecord[]  @relation("BlacklistActor")
+  updatedPolicies     SystemPolicy[]
+  equipmentReports    EquipmentReport[]
+  notifications       Notification[]
+  auditLogs           AuditLog[]
+
+  @@map("users")
+}
+
+model GymSession {
+  id             String        @id @default(uuid())
+  name           String
+  sessionDate    DateTime      @map("session_date") @db.Date
+  startAt        DateTime      @map("start_at")
+  endAt          DateTime      @map("end_at")
+  ticketCapacity Int           @default(30) @map("ticket_capacity")
+  status         SessionStatus @default(UPCOMING)
+  isPrimeTime    Boolean       @default(false) @map("is_prime_time")
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  bookings Booking[]
+
+  @@index([sessionDate, startAt])
+  @@map("gym_sessions")
+}
+
+model PhysicalTicket {
+  id               Int          @id
+  code             String       @unique
+  status           TicketStatus @default(AVAILABLE)
+  currentBookingId String?      @unique @map("current_booking_id")
+
+  bookings Booking[]
+
+  @@map("physical_tickets")
+}
+
+model Booking {
+  id               String        @id @default(uuid())
+  userId           String        @map("user_id")
+  sessionId        String        @map("session_id")
+  ticketId         Int?          @map("ticket_id")
+  source           BookingSource @default(ONLINE)
+  status           BookingStatus
+  queueNumber      Int           @map("queue_number")
+  waitlistJoinedAt DateTime?     @map("waitlist_joined_at")
+  offerExpiresAt   DateTime?     @map("offer_expires_at")
+  checkedInAt      DateTime?     @map("checked_in_at")
+  returnedAt       DateTime?     @map("returned_at")
+  createdAt        DateTime      @default(now()) @map("created_at")
+
+  user     User            @relation(fields: [userId], references: [id])
+  session  GymSession      @relation(fields: [sessionId], references: [id])
+  ticket   PhysicalTicket? @relation(fields: [ticketId], references: [id])
+  events   TicketEvent[]
+  penalty  PenaltyRecord?
+
+  @@index([sessionId, status, queueNumber])
+  @@index([userId, status])
+  @@map("bookings")
+}
+
+model TicketEvent {
+  id        String          @id @default(uuid())
+  bookingId String          @map("booking_id")
+  eventType TicketEventType @map("event_type")
+  actorId   String?         @map("actor_id")
+  note      String?
+  createdAt DateTime        @default(now()) @map("created_at")
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  actor   User?   @relation("ActorEvents", fields: [actorId], references: [id])
+
+  @@index([bookingId, createdAt])
+  @@map("ticket_events")
+}
+
+model PenaltyRecord {
+  id           String    @id @default(uuid())
+  userId       String    @map("user_id")
+  bookingId    String    @unique @map("booking_id")
+  offenceLevel Int       @map("offence_level")
+  suspendStart DateTime  @map("suspend_start")
+  suspendEnd   DateTime  @map("suspend_end")
+  reason       String
+  overriddenBy String?   @map("overridden_by")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  user     User    @relation("UserPenalties", fields: [userId], references: [id])
+  booking  Booking @relation(fields: [bookingId], references: [id])
+  override User?   @relation("OverriddenPenalties", fields: [overriddenBy], references: [id])
+
+  @@index([userId, createdAt])
+  @@map("penalty_records")
+}
+
+model BlacklistRecord {
+  id        String          @id @default(uuid())
+  userId    String          @map("user_id")
+  action    BlacklistAction
+  reason    String
+  actorId   String          @map("actor_id")
+  createdAt DateTime        @default(now()) @map("created_at")
+
+  user  User @relation("BlacklistSubject", fields: [userId], references: [id])
+  actor User @relation("BlacklistActor", fields: [actorId], references: [id])
+
+  @@index([userId, createdAt])
+  @@map("blacklist_records")
+}
+
+model SystemPolicy {
+  key         String   @id
+  value       String
+  description String
+  updatedBy   String?  @map("updated_by")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  updater User? @relation(fields: [updatedBy], references: [id])
+
+  @@map("system_policies")
+}
+
+model EquipmentItem {
+  id              String             @id @default(uuid())
+  nameTh          String             @map("name_th")
+  nameEn          String             @map("name_en")
+  conditionStatus EquipmentCondition @default(NORMAL) @map("condition_status")
+  note            String?
+  updatedAt       DateTime           @updatedAt @map("updated_at")
+
+  reports EquipmentReport[]
+
+  @@map("equipment_items")
+}
+
+model EquipmentReport {
+  id          String       @id @default(uuid())
+  equipmentId String       @map("equipment_id")
+  reportedBy  String       @map("reported_by")
+  description String
+  status      ReportStatus @default(OPEN)
+  createdAt   DateTime     @default(now()) @map("created_at")
+
+  equipment EquipmentItem @relation(fields: [equipmentId], references: [id], onDelete: Cascade)
+  reporter  User          @relation(fields: [reportedBy], references: [id])
+
+  @@index([equipmentId, createdAt])
+  @@map("equipment_reports")
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  type      String
+  titleKey  String   @map("title_key")
+  payload   Json?
+  isRead    Boolean  @default(false) @map("is_read")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead, createdAt])
+  @@map("notifications")
+}
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  actorId     String?  @map("actor_id")
+  action      String
+  entityType  String   @map("entity_type")
+  entityId    String   @map("entity_id")
+  beforeState Json?    @map("before_state")
+  afterState  Json?    @map("after_state")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+model PageVisit {
+  id              String   @id @default(uuid())
+  path            String
+  anonVisitorHash String   @map("anon_visitor_hash")
+  userAgentType   String   @map("user_agent_type")
+  visitedAt       DateTime @default(now()) @map("visited_at")
+
+  @@index([visitedAt, path])
+  @@map("page_visits")
+}
+
